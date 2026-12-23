@@ -11,8 +11,8 @@ module Plugins
         def after_class_defined(subclass, &block)
           tracer = TracePoint.new(:end) do |tp|
             next unless tp.self == subclass
-            instance_exec(subclass, &block)
             tracer.disable
+            instance_exec(subclass, &block)
           end
           tracer.enable
         end
