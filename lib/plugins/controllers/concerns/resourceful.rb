@@ -27,9 +27,8 @@ module Plugins
 
         included do
 
-          class_attribute :resourceful_params_
-          class_attribute :resource_action_access
-          class_attribute :collection_action_access
+          include ::Plugins::Decorators.inheritables.class_attributes
+          inheritable_class_attribute :resourceful_params_, :resource_action_access, :collection_action_access
           self.resourceful_params_ = {}
           self.resource_action_access = nil
           self.collection_action_access = nil
@@ -38,21 +37,8 @@ module Plugins
 
         module ClassMethods
 
-          def resourceful_params_key
-            self.to_s
-          end
-
-          def inherited(sub)
-            super(sub)
-            parent_key = resourceful_params_key
-            sub_key = sub.resourceful_params_key
-            return if self.resourceful_params_[parent_key].blank?
-
-            sub.resourceful_params_[sub_key] = self.resourceful_params_[parent_key].dup
-          end
-
           def init_resourceful_params
-            self.resourceful_params_[self.to_s] = {
+            self.resourceful_params_ = {
               resource_context: nil,
               model_klass: nil,
               resource_identifier: nil,
@@ -64,41 +50,53 @@ module Plugins
                 self.class <= ActionController::API ? nil : model_klass_constant.model_name.param_key
               },
               query_scope: nil,
+              default_query_scope: ->(query) { query },
               query_includes: nil,
               after_fetch_resource: nil,
               resource_actions: [ :show, :new, :create, :edit, :update, :destroy ],
               resources_actions: [ :index ],
               resource_params_attributes: nil,
               new_resource: nil,
-              should_paginate: true
+              should_paginate: true,
+              resourceful_redirects: nil,
+              use_model_view_path: true,
+              model_view_path: -> {
+                klass = _model_klass
+                klass = klass.safe_constantize if klass.is_a?(String)
+                next unless klass.is_a?(Class)
+
+                base_class = klass.respond_to?(:base_class) ? klass.base_class : klass
+                next if klass == base_class
+
+                class_name = klass.name
+                next if class_name.blank?
+
+                class_name.demodulize.underscore.pluralize
+              }
             }
           end
 
           def resourceful_params key=nil
-            params_key = resourceful_params_key
-            if self.resourceful_params_[params_key].blank?
+            if self.resourceful_params_.blank?
               init_resourceful_params
             end
             if(key)
-              return self.resourceful_params_[params_key][key]
+              return self.resourceful_params_[key]
             else
-              return self.resourceful_params_[params_key]
+              return self.resourceful_params_
             end
           end
 
           def resourceful_params_merge! opts = {}
-            params_key = resourceful_params_key
             current_opts = resourceful_params
-            current_opts = current_opts.merge!(opts)
-            self.resourceful_params_[params_key] = current_opts
+            self.resourceful_params_ = current_opts.merge(opts)
           end
 
           def set_resource_param key, value
-            params_key = resourceful_params_key
-            if self.resourceful_params_[params_key].blank?
+            if self.resourceful_params_.blank?
               init_resourceful_params
             end
-            self.resourceful_params_[params_key][key] = value
+            self.resourceful_params_ = self.resourceful_params_.merge(key => value)
           end
 
           def fetch_resource_and_collection!(args = {}, &block)
@@ -107,13 +105,13 @@ module Plugins
           end
 
           def fetch_resource!(args = {}, &block)
-            resourceful_params.merge!(args)
+            resourceful_params_merge!(args)
             yield if block_given?
             before_action :fetch_resource, only: resource_actions
           end
 
           def fetch_resources!(args = {}, &block)
-            resourceful_params.merge!(args)
+            resourceful_params_merge!(args)
             yield if block_given?
             before_action :fetch_resources, only: resources_actions
           end
@@ -183,6 +181,18 @@ module Plugins
                 set_resource_param :query_scope, block
               else
                 set_resource_param :query_scope, query
+              end
+            end
+          end
+
+          def default_query_scope(query = nil, &block)
+            if query.blank? && !block_given?
+              resourceful_params(:default_query_scope)
+            else
+              if block_given?
+                set_resource_param :default_query_scope, block
+              else
+                set_resource_param :default_query_scope, query
               end
             end
           end
@@ -305,6 +315,30 @@ module Plugins
               else
                 set_resource_param :should_paginate, pg
               end
+            end
+          end
+
+          def resourceful_redirects(redirects = nil, &block)
+            if redirects.nil? && !block_given?
+              resourceful_params(:resourceful_redirects)
+            else
+              set_resource_param(:resourceful_redirects, block_given? ? block : redirects)
+            end
+          end
+
+          def use_model_view_path(value = nil, &block)
+            if value.nil? && !block_given?
+              resourceful_params(:use_model_view_path)
+            else
+              set_resource_param(:use_model_view_path, block_given? ? block : value)
+            end
+          end
+
+          def model_view_path(path = nil, &block)
+            if path.nil? && !block_given?
+              resourceful_params(:model_view_path)
+            else
+              set_resource_param(:model_view_path, block_given? ? block : path)
             end
           end
 
@@ -483,6 +517,7 @@ module Plugins
         def _query
           model = _apply_query_includes(model_klass_constant)
           query = get_value(:query_scope, model) || model.where.not(id: nil)
+          query = get_value(:default_query_scope, query) || query
           if(params[:order_by])
             query = query.order params[:order_by]
           end
@@ -588,7 +623,7 @@ module Plugins
         def pagination_info
           hash = {}
           if headers
-            config = Plugins.config.api.pagination.config
+            config = pagination_config
             hash[config.per_page] = headers[config.per_page].to_i
             hash[config.page] = headers[config.page].to_i if config.page
             if config.include_total
@@ -596,12 +631,28 @@ module Plugins
               if hash[config.per_page].to_i > 0
                 hash[config.total_page] = (hash[config.total].to_f / hash[config.per_page]).ceil
                 if hash[config.page]
-                  hash[config.last_page] = hash[config.page] >= hash["Total-Pages"]
+                  hash[config.last_page] = hash[config.page] >= hash[config.total_page]
                 end
               end
             end
             hash
           end
+        end
+
+        def resourceful_redirect_to(action_name, notice: nil, alert: nil, status: nil, fallback: nil)
+          path = resourceful_redirect_path(action_name, fallback: fallback)
+          options = {}
+          options[:notice] = notice if notice.present?
+          options[:alert] = alert if alert.present?
+          options[:status] = status if status.present?
+          redirect_to(path, **options)
+        end
+
+        def resourceful_redirect_path(action_name, fallback: nil)
+          rule = resourceful_redirect_rule_for(action_name)
+          return fallback if rule.blank?
+
+          resourceful_redirect_path_for(rule, fallback: fallback)
         end
 
         def paginated_collection?(collection)
@@ -610,9 +661,86 @@ module Plugins
             (collection.respond_to?(:total_count) || collection.respond_to?(:total_entries))
         end
 
+        def _prefixes
+          prefixes = super
+          return prefixes unless get_value(:use_model_view_path)
+
+          view_base_path = params[:view_base_path] if request
+          model_path = get_value(:model_view_path)
+
+          priority_prefixes = []
+          priority_prefixes << view_base_path if view_base_path.present?
+          priority_prefixes << "#{controller_path}/#{model_path}" if model_path.present?
+
+          priority_prefixes.concat(prefixes).uniq
+        end
+
+        def resourceful_redirect_rule_for(action_name)
+          redirects = params[:resourceful_redirects].presence if request
+          redirects = get_value(:resourceful_redirects) if redirects.blank?
+          redirects = redirects.to_unsafe_h if redirects.respond_to?(:to_unsafe_h)
+          redirects = redirects.to_h if redirects.respond_to?(:to_h)
+          redirects = redirects.with_indifferent_access if redirects.respond_to?(:with_indifferent_access)
+          redirects&.[](action_name.to_s)
+        end
+
+        def resourceful_redirect_path_for(rule, fallback: nil)
+          return rule if rule.is_a?(String) && rule.start_with?("/")
+
+          if rule.is_a?(Hash)
+            rule = rule.with_indifferent_access
+            return rule[:path] if rule[:path].is_a?(String) && rule[:path].start_with?("/")
+
+            action = rule[:to] || rule[:action]
+            route_params = resourceful_redirect_route_params(rule[:params])
+            route_params[:id] = resourceful_redirect_record_param(rule[:id]) if rule.key?(:id)
+            return fallback if action.blank?
+
+            resourceful_redirect_action_path(action, route_params, fallback: fallback)
+          else
+            resourceful_redirect_action_path(rule, {}, fallback: fallback)
+          end
+        end
+
+        def resourceful_redirect_action_path(action, route_params, fallback: nil)
+          action = action.to_s
+          return fallback if action.blank?
+
+          route_params = route_params.symbolize_keys if route_params.respond_to?(:symbolize_keys)
+          route_params ||= {}
+          if %w[show edit].include?(action)
+            route_params[:id] ||= record.to_param if record
+          end
+
+          url_for({ action: action, only_path: true }.merge(route_params))
+        rescue ActionController::UrlGenerationError
+          fallback
+        end
+
+        def resourceful_redirect_route_params(config)
+          return {} if config.blank?
+
+          config = config.to_unsafe_h if config.respond_to?(:to_unsafe_h)
+          config = config.to_h if config.respond_to?(:to_h)
+          config.each_with_object({}) do |(key, value), hash|
+            hash[key] = resourceful_redirect_record_param(value)
+          end
+        end
+
+        def resourceful_redirect_record_param(value)
+          case value
+          when :record, "record"
+            record&.to_param
+          when Symbol
+            record&.public_send(value)
+          else
+            value
+          end
+        end
+
         def get_value key, *args
           value = self.class.resourceful_params key.to_sym
-          if value.nil? && ![:model_klass, :resource_context, :resource_actions, :resources_actions].include?(key)
+          if value.nil? && ![:model_klass, :resource_context, :resource_actions, :resources_actions, :resourceful_redirects, :use_model_view_path, :model_view_path].include?(key)
             mod = model_class_constant
             if mod.respond_to?(:api_resource?) && mod.api_resource?
               ctx = resource_context
