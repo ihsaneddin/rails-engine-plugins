@@ -30,7 +30,8 @@ module Plugins
           when :opt
             fixed_args << args_list[i] if i < args_list.length
           when :rest
-            splat_args = i < args_list.length ? args_list[i..] : []
+            splat_args = args_list.drop(i)
+            keyword_args = has_keyrest ? provided_kwargs : provided_kwargs.slice(*keyword_names)
             break
           when :keyreq
             if provided_kwargs.key?(name)
